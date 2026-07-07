@@ -21,6 +21,17 @@ CPU-independent pulse generation and position counting.
 
 ## Installation
 
+### Requirements
+
+- An **RP2040** (Raspberry Pi Pico) or **RP2350** (Pico 2) board. The library uses
+  chip-specific PIO and DMA hardware and does not run on other MicroPython ports.
+- **MicroPython 1.22 or newer** (stock firmware — no custom build or C modules
+  needed). The library depends on the `rp2.DMA` class, which was introduced in
+  MicroPython 1.22.0; **1.22.2 or newer is recommended** as it includes fixes to
+  the rp2 DMA implementation. On older firmware you will get
+  `AttributeError: type object 'rp2' has no attribute 'DMA'` — upgrade the firmware
+  from [micropython.org/download](https://micropython.org/download/).
+
 ### On the Pico (via mip)
 
 From the MicroPython REPL:
@@ -142,7 +153,73 @@ python tests/test_hil.py
 | `test_accel_profile` | Step frequency is monotonically increasing at the start and decreasing at the end of a move |
 | `test_replan_profile` | Mid-move `maxSpeed` change triggers `_replan()`; verifies the step frequency drops from the fast cruise speed to the new lower speed |
 
+## Pinout and wiring
+
+### Which pins to use
+
+Every pin is a **constructor argument** — there are no hardcoded GPIO numbers in the
+library, so you may use **any** free GPIO for each signal. Each axis uses up to three
+pins, all optional to relocate:
+
+| Signal | Constructor arg | Direction | Wire to driver | Required |
+| --- | --- | --- | --- | --- |
+| Step | `stepPin` | output (pulse train) | STEP / PUL | yes |
+| Direction | `dirPin` | output (level) | DIR | yes |
+| Enable | `enablePin` | output (active-low) | EN / ENA | no (pass `None`) |
+
+```
+ Raspberry Pi Pico                      Stepper driver (e.g. A4988 / DRV8825 / TMC2209)
+ ┌───────────────┐                      ┌──────────────────────┐
+ │  GPIO stepPin ├──────────────────────┤ STEP                 │
+ │  GPIO dirPin  ├──────────────────────┤ DIR                  │
+ │  GPIO enable  ├──────────────────────┤ EN  (active-low)     │
+ │           GND ├──────────────────────┤ GND (common ground)  │
+ └───────────────┘                      └──────────────────────┘
+```
+
+Accept either a GPIO number or a `machine.Pin` object for any of these, e.g.
+`SmartStepper(stepPin=27, dirPin=26, enablePin=25)` or
+`SmartStepper(stepPin=machine.Pin(27), ...)`.
+
+There is **no pin-adjacency requirement**: `stepPin`, `dirPin`, and `enablePin` can
+be any GPIOs in any order. (The step pin uses a single PIO side-set pin, and the
+counter's inputs are independent — none of the usual multi-pin PIO grouping
+constraints apply.)
+
+Internally the step pin is attached to **two** PIO blocks at once: PIO0 generates the
+pulse train on it (side-set), and PIO1 counts the same pulses on it (`in_base`) for
+position tracking. You still wire only one physical STEP line to the driver — the
+count is taken from the pulses actually emitted.
+
+### Changing the pinout
+
+Just pass different pin numbers to the constructor; nothing else needs to change. For
+the bundled tests, edit `tests/test_config.py` (Pico-side) and `tests/hil_config.py`
+(host-side Saleae channel ↔ GPIO mapping) to match your wiring.
+
+### Resource constraints (PIO / state machines)
+
+These limit *how many* instances and *which PIO blocks* the library uses — they do
+**not** restrict which GPIO pins you choose:
+
+- **PIO0** (state machines 0–3) is used for pulse **generation**; **PIO1** (state
+  machines 4–7) is used for pulse **counting**. This assignment is fixed.
+- **Maximum 4 simultaneous stepper instances** (four generator + four counter state
+  machines). Creating a 5th raises a runtime error.
+- The library **claims PIO0 and PIO1 state machines**, so it will conflict with any
+  other code that uses those PIO blocks. Keep unrelated PIO programs on the remaining
+  free state machines, or avoid PIO0/PIO1 in that code.
+- The fixed TX/RX FIFO addresses and DMA trigger register used internally are indexed
+  by state-machine number, **not** by GPIO — which is why pin choice stays free.
+
 ## Usage
+
+> **Blocking vs async APIs.** Single-axis `SmartStepper` moves are non-blocking at
+> the hardware level (DMA/PIO run the move); you poll for completion with the
+> blocking `waitEndOfMove()` shown below. The **multi-axis (`MultiAxis`), arc
+> (`Arc`), and homing** APIs are `asyncio` coroutines — call them with `await`
+> inside an async function and run it with `asyncio.run(...)`. See the multi-axis,
+> arc, and homing examples further down.
 
 ### Basic setup
 
